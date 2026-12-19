@@ -1,4 +1,5 @@
 import { CodexTurnOrdinals } from './codex-turn-ordinals'
+import { CodexOpenTextItems } from './codex-open-text-items'
 import { writeMcpAppRow } from '../../../native-chat/mcp-apps/mcp-app-row-write'
 import type { AgentJournalItemIdentity } from '../../../../shared/agent-session/journal/agent-session-journal-identity'
 import { codexJournalItem } from '../items/codex-structured-item-translation'
@@ -50,6 +51,7 @@ export class CodexJournalItems {
   readonly ordinals = new CodexTurnOrdinals()
   readonly activeItems = new Map<string, CodexActiveJournalItem>()
   readonly streams
+  readonly openText: CodexOpenTextItems
   /** Each item's row: live by `codexStructuredItemKey`; imported or seeded by `codexTurnItemKey`. */
   readonly identities = new Map<string, AgentJournalItemIdentity>()
   private readonly details = new Map<string, string>()
@@ -76,9 +78,12 @@ export class CodexJournalItems {
       maxRetainedBytes: deps.maxRetainedBytes,
       schedule: deps.schedule,
       turnIdFor: (threadId, params) => readCodexTurnId(params) ?? this.activeTurn(threadId),
-      identityFor: (threadId, turnId, item) => this.identityFor(threadId, turnId, item),
-      attributionFor: deps.attributionFor
+      identityFor: (t, turn, item) =>
+        this.openText.note(t, turn, item, this.identityFor(t, turn, item), false),
+      attributionFor: deps.attributionFor,
+      onPersisted: (key) => this.openText.markPersisted(key)
     })
+    this.openText = new CodexOpenTextItems(this, deps.sink, activeTurn, deps.historyImport)
   }
 
   detailFor(threadId: string, itemId: string): string | null {
@@ -145,8 +150,7 @@ export class CodexJournalItems {
     }
     if (!translated.body) {
       if (event.method === 'item/completed') {
-        this.streams.forget(event.threadId, item.id)
-        this.activeItems.delete(itemKey)
+        this.openText.finish(event.threadId, item.id, itemKey)
       } else {
         const admission = this.trimActiveState(this.growsActiveSet(itemKey, item))
         if (!admission.accepted) {
@@ -184,20 +188,20 @@ export class CodexJournalItems {
       })
     }
     if (event.method === 'item/completed') {
-      this.streams.forget(event.threadId, item.id)
-      this.activeItems.delete(itemKey)
+      this.openText.finish(event.threadId, item.id, itemKey)
     } else {
       const trimAdmission = this.trimActiveState(this.growsActiveSet(itemKey, item))
       if (!trimAdmission.accepted) {
         return { handled: true, admission: trimAdmission }
       }
-      this.track(event.threadId, turnId, item, identity, receivedAt)
+      this.track(event.threadId, turnId, item, identity, receivedAt, true)
     }
     return { handled: true, admission: CODEX_JOURNAL_ADMITTED }
   }
 
   dispose(): void {
     this.streams.dispose()
+    this.openText.clear()
     this.identities.clear()
     this.details.clear()
     this.activeItems.clear()
@@ -213,12 +217,14 @@ export class CodexJournalItems {
     turnId: string | null,
     item: CodexThreadItem,
     identity: AgentJournalItemIdentity,
-    startedAt?: number
+    startedAt?: number,
+    persisted = false
   ): AgentJournalItemIdentity {
     const retainedItem = codexCommandOutlivesTurn(item)
       ? (boundStreamItem(item) as CodexThreadItem)
       : item
     this.streams.track(threadId, turnId, retainedItem, identity, startedAt)
+    this.openText.note(threadId, turnId, retainedItem, identity, persisted)
     this.activeItems.set(codexStructuredItemKey(threadId, item.id), {
       threadId,
       turnId,
@@ -297,6 +303,7 @@ export class CodexJournalItems {
         this.suppress(evicted.threadId, evicted.turnId ?? 'outside-turn')
       }
       this.activeItems.delete(oldest)
+      this.openText.delete(oldest)
     }
     return CODEX_JOURNAL_ADMITTED
   }

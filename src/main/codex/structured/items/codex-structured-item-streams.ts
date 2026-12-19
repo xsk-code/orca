@@ -119,6 +119,7 @@ export function createCodexStructuredItemStreams(
       return false
     }
     tracker.markPersisted(key, text.length)
+    deps.onPersisted?.(key)
     pendingCheckpoints.delete(key)
     return true
   }

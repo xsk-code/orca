@@ -236,3 +236,297 @@ it('journals a Codex model switch in its turn, recognizes it as a notice, and ke
   })
   expect(fold.foldedRows.has(1)).toBe(false)
 })
+
+function retryRecorder() {
+  const rows = new Map<string, unknown>()
+  const tombstones: string[] = []
+  let rejectTombstone = false
+  const translator = createCodexJournalTranslator({
+    primaryThreadId: () => 't',
+    sink: {
+      appendItem: (identity, body) => rows.set(agentJournalItemKey(identity), body),
+      appendTombstone: (identity) => {
+        const key = agentJournalItemKey(identity)
+        tombstones.push(key)
+        rows.delete(key)
+      },
+      tryAppendTombstone: (identity) => {
+        if (rejectTombstone) {
+          return { accepted: false, reason: 'backpressure' }
+        }
+        const key = agentJournalItemKey(identity)
+        tombstones.push(key)
+        rows.delete(key)
+        return { accepted: true }
+      },
+      publish: () => {}
+    }
+  })
+  const send = (method: string, params: Record<string, unknown>, threadId = 't') =>
+    translator.handle({ type: 'notification', sessionId: 's', threadId, method, params })
+  const assistantKeys = () => [...rows.keys()].filter((key) => key.startsWith('codex:'))
+  const rowText = (key: string) => {
+    const body = rows.get(key)
+    return typeof body === 'object' && body !== null ? JSON.stringify(body) : ''
+  }
+  return {
+    rows,
+    tombstones,
+    translator,
+    send,
+    assistantKeys,
+    rowText,
+    setRejectTombstone: (value: boolean) => {
+      rejectTombstone = value
+    }
+  }
+}
+
+const RETRY_ERROR = {
+  turnId: 'turn-1',
+  willRetry: true,
+  error: {
+    message: 'Reconnecting... 1/5',
+    codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+    additionalDetails: 'stream disconnected before completion'
+  }
+}
+
+it('discards persisted and buffered partial drafts across explicit Codex retries and reuses ordinals', () => {
+  const rec = retryRecorder()
+  rec.send('turn/started', { threadId: 't', turn: { id: 'turn-1' } })
+  rec.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'userMessage', id: 'user-1', content: [] }
+  })
+  rec.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'commentary', text: '' }
+  })
+  rec.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'commentary', text: 'Checking files.' }
+  })
+  rec.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-retry-1', text: '' }
+  })
+  rec.send('item/agentMessage/delta', {
+    threadId: 't',
+    turnId: 'turn-1',
+    itemId: 'msg-retry-1',
+    delta: 'Partial persisted draft'
+  })
+  rec.translator.flush()
+  rec.send('error', RETRY_ERROR)
+  rec.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-retry-2', text: '' }
+  })
+  rec.send('item/agentMessage/delta', {
+    threadId: 't',
+    turnId: 'turn-1',
+    itemId: 'msg-retry-2',
+    delta: 'Partial buffered draft'
+  })
+  rec.send('error', RETRY_ERROR)
+  rec.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-final', text: '' }
+  })
+  rec.send('item/agentMessage/delta', {
+    threadId: 't',
+    turnId: 'turn-1',
+    itemId: 'msg-final',
+    delta: 'Final answer'
+  })
+  rec.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-final', text: 'Final answer' }
+  })
+  rec.send('turn/completed', { threadId: 't', turn: { id: 'turn-1', status: 'completed' } })
+  rec.translator.flush()
+
+  expect(rec.assistantKeys()).toEqual(['codex:t:turn-1:1', 'codex:t:turn-1:2'])
+  expect(rec.rowText('codex:t:turn-1:1')).toContain('Checking files.')
+  expect(rec.rowText('codex:t:turn-1:2')).toContain('Final answer')
+  expect(rec.rowText('codex:t:turn-1:2')).not.toContain('Partial')
+  expect(rec.tombstones).toEqual(['codex:t:turn-1:2'])
+})
+
+it('discards an uncompleted draft when a silent retry starts via item/started or delta only', () => {
+  for (const mode of ['started', 'delta-only'] as const) {
+    const rec = retryRecorder()
+    rec.send('turn/started', { threadId: 't', turn: { id: 'turn-1' } })
+    rec.send('item/completed', {
+      threadId: 't',
+      turnId: 'turn-1',
+      item: { type: 'userMessage', id: 'user-1', content: [] }
+    })
+    rec.send('item/started', {
+      threadId: 't',
+      turnId: 'turn-1',
+      item: { type: 'agentMessage', id: 'msg-a', text: '' }
+    })
+    rec.send('item/agentMessage/delta', {
+      threadId: 't',
+      turnId: 'turn-1',
+      itemId: 'msg-a',
+      delta: 'Abandoned draft'
+    })
+    rec.translator.flush()
+    if (mode === 'started') {
+      rec.send('item/started', {
+        threadId: 't',
+        turnId: 'turn-1',
+        item: { type: 'agentMessage', id: 'msg-b', text: '' }
+      })
+    }
+    rec.send('item/agentMessage/delta', {
+      threadId: 't',
+      turnId: 'turn-1',
+      itemId: 'msg-b',
+      delta: 'Replacement answer'
+    })
+    rec.send('item/completed', {
+      threadId: 't',
+      turnId: 'turn-1',
+      item: { type: 'agentMessage', id: 'msg-b', text: 'Replacement answer' }
+    })
+    rec.send('turn/completed', { threadId: 't', turn: { id: 'turn-1', status: 'completed' } })
+    rec.translator.flush()
+
+    expect(rec.assistantKeys()).toEqual(['codex:t:turn-1:1'])
+    expect(rec.rowText('codex:t:turn-1:1')).toContain('Replacement answer')
+    expect(rec.tombstones).toEqual(['codex:t:turn-1:1'])
+  }
+})
+
+it('preserves interrupted partial replies, running commands, and other threads on retry', () => {
+  const stopped = retryRecorder()
+  stopped.send('turn/started', { threadId: 't', turn: { id: 'turn-stop' } })
+  stopped.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-stop',
+    item: { type: 'userMessage', id: 'u-stop', content: [] }
+  })
+  stopped.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-stop',
+    item: { type: 'agentMessage', id: 'msg-stop', text: '' }
+  })
+  stopped.send('item/agentMessage/delta', {
+    threadId: 't',
+    turnId: 'turn-stop',
+    itemId: 'msg-stop',
+    delta: 'Stopped partial reply'
+  })
+  stopped.translator.flush()
+  stopped.send('turn/completed', {
+    threadId: 't',
+    turn: { id: 'turn-stop', status: 'interrupted' }
+  })
+  stopped.translator.flush()
+
+  expect(stopped.assistantKeys()).toEqual(['codex:t:turn-stop:1'])
+  expect(stopped.rowText('codex:t:turn-stop:1')).toContain('Stopped partial reply')
+  expect(stopped.tombstones).toEqual([])
+
+  const scoped = retryRecorder()
+  scoped.send('turn/started', { threadId: 't', turn: { id: 'turn-1' } })
+  scoped.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'userMessage', id: 'u-1', content: [] }
+  })
+  scoped.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'commandExecution', id: 'cmd-1', command: 'echo hi', status: 'inProgress' }
+  })
+  scoped.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'root-draft', text: '' }
+  })
+  scoped.send('item/agentMessage/delta', {
+    threadId: 't',
+    turnId: 'turn-1',
+    itemId: 'root-draft',
+    delta: 'Root draft'
+  })
+  scoped.send('turn/started', { threadId: 'child', turn: { id: 'turn-c' } }, 'child')
+  scoped.send(
+    'item/started',
+    {
+      threadId: 'child',
+      turnId: 'turn-c',
+      item: { type: 'agentMessage', id: 'child-msg', text: '' }
+    },
+    'child'
+  )
+  scoped.send(
+    'item/agentMessage/delta',
+    { threadId: 'child', turnId: 'turn-c', itemId: 'child-msg', delta: 'Child reply' },
+    'child'
+  )
+  scoped.translator.flush()
+  scoped.send('error', RETRY_ERROR)
+
+  expect(scoped.tombstones).toEqual(['codex:t:turn-1:1'])
+  expect(scoped.rows.has('orca:codex-item%3At%3Acmd-1')).toBe(true)
+  expect(scoped.rowText('codex:child:turn-c:0')).toContain('Child reply')
+})
+
+it('keeps the draft intact when retry tombstoning hits backpressure and retries cleanly', () => {
+  const rec = retryRecorder()
+  rec.send('turn/started', { threadId: 't', turn: { id: 'turn-1' } })
+  rec.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'userMessage', id: 'user-1', content: [] }
+  })
+  rec.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-a', text: '' }
+  })
+  rec.send('item/agentMessage/delta', {
+    threadId: 't',
+    turnId: 'turn-1',
+    itemId: 'msg-a',
+    delta: 'Draft before backpressure'
+  })
+  rec.translator.flush()
+
+  rec.setRejectTombstone(true)
+  expect(rec.send('error', RETRY_ERROR)).toEqual({ accepted: false, reason: 'backpressure' })
+  expect(rec.rowText('codex:t:turn-1:1')).toContain('Draft before backpressure')
+  expect(rec.tombstones).toEqual([])
+
+  rec.setRejectTombstone(false)
+  expect(rec.send('error', RETRY_ERROR)).toEqual({ accepted: true })
+  expect(rec.tombstones).toEqual(['codex:t:turn-1:1'])
+
+  rec.send('item/started', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-b', text: '' }
+  })
+  rec.send('item/completed', {
+    threadId: 't',
+    turnId: 'turn-1',
+    item: { type: 'agentMessage', id: 'msg-b', text: 'Retry succeeded' }
+  })
+  rec.send('turn/completed', { threadId: 't', turn: { id: 'turn-1', status: 'completed' } })
+
+  expect(rec.assistantKeys()).toEqual(['codex:t:turn-1:1'])
+  expect(rec.rowText('codex:t:turn-1:1')).toContain('Retry succeeded')
+})

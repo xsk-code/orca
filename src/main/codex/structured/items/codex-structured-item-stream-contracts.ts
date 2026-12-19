@@ -15,6 +15,7 @@ export type CodexItemStreamDeps = {
     item: CodexThreadItem
   ) => AgentJournalItemIdentity
   attributionFor: CodexRowAttribution
+  onPersisted?: (key: string) => void
   coalesceMs?: number
   maxRetainedBytes?: number
   maxTotalRetainedBytes?: number
